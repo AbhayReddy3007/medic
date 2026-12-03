@@ -100,3 +100,56 @@ def save_sources_json(dimension_dir: Path, molecule_name: str, grounding_calls: 
     except Exception as error:
         logger.warning("Could not save sources JSON for %r: %s", molecule_name, error)
         return None
+
+
+_VERTEX_REDIRECT_HOST = "vertexaisearch.cloud.google.com"
+
+
+def load_saved_sources(dimension_dir: Path, drug_name: str, created_at=None) -> dict:
+    """Read the sources saved by `save_sources_json`, for the run closest in time to `created_at`.
+
+    Returns {"file", "sources": [{url, title, domain, steps}], "domains"}; the latest file is used
+    when `created_at` is missing.
+    """
+    from datetime import timezone
+    from urllib.parse import urlparse
+
+    import pandas as pd
+
+    safe_name = re.sub(r"[^\w.-]+", "_", str(drug_name).strip()).strip("._") or "unknown"
+    folder = Path(dimension_dir) / "sources" / safe_name
+    files = sorted(folder.glob("sources_*.json")) if folder.is_dir() else []
+    by_url: dict[str, dict] = {}
+    chosen = None
+    if files:
+        created = pd.to_datetime(created_at, errors="coerce", utc=True)
+
+        def distance(path: Path) -> float:
+            try:
+                ran_at = datetime.fromisoformat(json.loads(path.read_text(encoding="utf-8"))["run_timestamp"])
+                return abs((ran_at.astimezone(timezone.utc) - created).total_seconds())
+            except Exception:
+                return float("inf")
+
+        chosen = min(files, key=distance) if pd.notna(created) else files[-1]
+        try:
+            data = json.loads(chosen.read_text(encoding="utf-8"))
+        except Exception:
+            data, chosen = {}, None
+        for step, records in (data.get("sources_by_step") or {}).items():
+            for record in records or []:
+                url = record.get("url") if isinstance(record, dict) else None
+                if not url:
+                    continue
+                entry = by_url.setdefault(
+                    url, {"url": url, "title": record.get("title"), "domain": record.get("domain"), "steps": []}
+                )
+                if step not in entry["steps"]:
+                    entry["steps"].append(step)
+
+    domains: list[str] = []
+    for url in by_url:
+        host = (urlparse(url).hostname or "").removeprefix("www.")
+        if host and host != _VERTEX_REDIRECT_HOST and host not in domains:
+            domains.append(host)
+    return {"file": str(chosen) if chosen else None, "sources": list(by_url.values()), "domains": domains}
